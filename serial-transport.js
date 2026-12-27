@@ -1,8 +1,11 @@
 // Shared SerialPort contract for the receiver and esptool-js. WebSerial ports
-// already implement it; NativeUSBPort implements CDC ACM over WebUSB.
+// already implement it; NativeUSBPort implements CDC ACM and CP210x over WebUSB.
 (function (root) {
   'use strict';
   const vendorId = 0x303a;
+  const cp210xVendorId = 0x10c4;
+  const supportedVendorIds = [vendorId, cp210xVendorId];
+
   function cdc(config) {
     // Native Espressif CDC functions use adjacent control/data interfaces.
     // Never claim the vendor-specific JTAG or streaming interface.
@@ -21,13 +24,28 @@
       'This Espressif device has no native CDC serial interface. Use its native USB connector and enable CDC firmware or BOOT mode.',
     );
   }
+
+  function cp210x(config) {
+    for (const iface of config.interfaces)
+      for (const alt of iface.alternates) {
+        if (alt.interfaceClass !== 255) continue;
+        const input = alt.endpoints.find((e) => e.type === 'bulk' && e.direction === 'in');
+        const output = alt.endpoints.find((e) => e.type === 'bulk' && e.direction === 'out');
+        if (input && output) return { control: iface, ca: alt, input, output };
+      }
+    throw Error('No compatible CP210x vendor serial interface found on this USB device.');
+  }
+
   function check(result, operation) {
     if (result.status !== 'ok') throw Error(`${operation}: USB ${result.status}`);
   }
+
   class NativeUSBPort {
     constructor(device) {
-      if (device.vendorId !== vendorId) throw Error('WebUSB supports only native Espressif USB devices.');
+      if (!supportedVendorIds.includes(device.vendorId))
+        throw Error('WebUSB supports only native Espressif USB or CP210x devices.');
       this.device = device;
+      this.isCp210x = device.vendorId === cp210xVendorId;
       this.kind = 'webusb';
       this.readable = null;
       this.writable = null;
@@ -53,28 +71,50 @@
         await device.open();
         if (!device.configuration)
           await device.selectConfiguration(device.configurations[0].configurationValue);
-        this.endpoints = cdc(device.configuration);
-        const { control, ca, data, da } = this.endpoints;
-        for (const [iface, alternate] of [
-          [control, ca],
-          [data, da],
-        ]) {
+
+        if (this.isCp210x) {
+          this.endpoints = cp210x(device.configuration);
+          const { control, ca } = this.endpoints;
           try {
-            await device.claimInterface(iface.interfaceNumber);
+            await device.claimInterface(control.interfaceNumber);
           } catch (cause) {
             const message =
-              'WebUSB cannot claim the native USB serial interface. Another application or the operating system driver may own it. ' +
-              'On desktop Linux, the cdc_acm driver normally owns this interface: choose WebSerial instead, or temporarily detach that device’s CDC driver to test WebUSB. ' +
-              'This page cannot detach OS drivers; BOOT mode does not resolve driver ownership.';
+              'WebUSB cannot claim the CP210x interface. Close any other serial app (such as Serial USB Terminal) and try again.';
             throw Object.assign(Error(message, { cause }), { code: 'USB_INTERFACE_UNAVAILABLE' });
           }
-          if (iface.alternate.alternateSetting !== alternate.alternateSetting)
-            await device.selectAlternateInterface(iface.interfaceNumber, alternate.alternateSetting);
+          if (control.alternate.alternateSetting !== ca.alternateSetting)
+            await device.selectAlternateInterface(control.interfaceNumber, ca.alternateSetting);
+
+          this.signals = { dataTerminalReady: false, requestToSend: false };
+          await this.control(0x00, 0x0001); // IFC_ENABLE
+          await this.control(0x03, 0x0800); // SET_LINE_CTL (8N1)
+          await this.control(0x12, 0x000f); // PURGE TX/RX
+          await this.setBaudRate(baudRate);
+          await this.setSignals({ dataTerminalReady: false, requestToSend: false });
+        } else {
+          this.endpoints = cdc(device.configuration);
+          const { control, ca, data, da } = this.endpoints;
+          for (const [iface, alternate] of [
+            [control, ca],
+            [data, da],
+          ]) {
+            try {
+              await device.claimInterface(iface.interfaceNumber);
+            } catch (cause) {
+              const message =
+                'WebUSB cannot claim the native USB serial interface. Another application or the operating system driver may own it. ' +
+                'On desktop Linux, the cdc_acm driver normally owns this interface: choose WebSerial instead, or temporarily detach that device’s CDC driver to test WebUSB. ' +
+                'This page cannot detach OS drivers; BOOT mode does not resolve driver ownership.';
+              throw Object.assign(Error(message, { cause }), { code: 'USB_INTERFACE_UNAVAILABLE' });
+            }
+            if (iface.alternate.alternateSetting !== alternate.alternateSetting)
+              await device.selectAlternateInterface(iface.interfaceNumber, alternate.alternateSetting);
+          }
+          this.signals = { dataTerminalReady: false, requestToSend: false };
+          await this.setBaudRate(baudRate);
+          // CDC firmware (including S2 TinyUSB) waits for DTR before transmitting.
+          await this.setSignals({ dataTerminalReady: true, requestToSend: false });
         }
-        this.signals = { dataTerminalReady: false, requestToSend: false };
-        await this.setBaudRate(baudRate);
-        // CDC firmware (including S2 TinyUSB) waits for DTR before transmitting.
-        await this.setSignals({ dataTerminalReady: true, requestToSend: false });
         this.createStreams();
       } catch (e) {
         await device.close().catch(() => {});
@@ -90,7 +130,7 @@
         check(
           await this.device.controlTransferOut(
             {
-              requestType: 'class',
+              requestType: this.isCp210x ? 'vendor' : 'class',
               recipient: 'interface',
               request,
               value,
@@ -98,7 +138,7 @@
             },
             data,
           ),
-          'CDC control',
+          this.isCp210x ? 'CP210x control' : 'CDC control',
         );
       });
       this.controls = operation.catch(() => {});
@@ -107,6 +147,11 @@
     setBaudRate(baudRate) {
       if (!Number.isInteger(baudRate) || baudRate <= 0 || baudRate > 0xffffffff)
         throw Error('Invalid baud rate.');
+      if (this.isCp210x) {
+        const data = new Uint8Array(4);
+        new DataView(data.buffer).setUint32(0, baudRate, true);
+        return this.control(0x1e, 0, data); // SET_BAUDRATE
+      }
       const data = new Uint8Array(7);
       new DataView(data.buffer).setUint32(0, baudRate, true);
       data[6] = 8;
@@ -114,6 +159,18 @@
     }
     async setSignals(signals) {
       this.signals = { ...this.signals, ...signals };
+      if (this.isCp210x) {
+        if (signals.dataTerminalReady !== undefined || signals.requestToSend !== undefined) {
+          let value = 0;
+          if (signals.dataTerminalReady !== undefined)
+            value |= 0x0100 | (this.signals.dataTerminalReady ? 0x0001 : 0);
+          if (signals.requestToSend !== undefined)
+            value |= 0x0200 | (this.signals.requestToSend ? 0x0002 : 0);
+          await this.control(0x07, value); // SET_MHS
+        }
+        if (signals.break !== undefined) await this.control(0x05, signals.break ? 1 : 0);
+        return;
+      }
       if (signals.dataTerminalReady !== undefined || signals.requestToSend !== undefined)
         await this.control(
           0x22,
@@ -128,9 +185,6 @@
         device = this.device;
       const pending = [];
       const fill = () => {
-        // Keep a small, bounded pipeline of single-packet transfers. Larger USB
-        // requests can hang on replies ending at an exact packet boundary; one
-        // request at a time unnecessarily serializes browser/USB round trips.
         while (session.active && pending.length < 8)
           pending.push(
             device.transferIn(input.endpointNumber, input.packetSize).then(
@@ -150,7 +204,7 @@
               const { result, error } = await pending.shift();
               if (!session.active) return;
               if (error) throw error;
-              check(result, 'CDC read');
+              check(result, 'USB read');
               if (result.data?.byteLength) {
                 controller.enqueue(
                   new Uint8Array(result.data.buffer, result.data.byteOffset, result.data.byteLength),
@@ -174,8 +228,8 @@
         write: async (bytes) => {
           if (!session.active) throw Error('USB port is closed.');
           const result = await device.transferOut(output.endpointNumber, bytes);
-          check(result, 'CDC write');
-          if (result.bytesWritten !== bytes.byteLength) throw Error('Incomplete CDC write.');
+          check(result, 'USB write');
+          if (result.bytesWritten !== bytes.byteLength) throw Error('Incomplete USB write.');
         },
       });
     }
@@ -189,8 +243,6 @@
       } catch {}
       this.readable = null;
       this.writable = null;
-      // USBDevice.close cancels pending transfers and releases all claimed
-      // interfaces. Waiting for an idle bulk read before closing would deadlock.
       session.closing = this.device.close().finally(() => {
         if (this.session === session) this.session = null;
       });
@@ -222,7 +274,11 @@
       if (kind === 'webusb') {
         if (!navigator.usb)
           throw Error('WebUSB is unavailable. Use a browser with WebUSB support over HTTPS or localhost.');
-        return wrap(await navigator.usb.requestDevice({ filters: [{ vendorId }] }));
+        return wrap(
+          await navigator.usb.requestDevice({
+            filters: [{ vendorId }, { vendorId: cp210xVendorId }],
+          }),
+        );
       }
       if (!navigator.serial) throw Error('WebSerial is unavailable. Choose native USB (WebUSB).');
       return navigator.serial.requestPort();
@@ -230,7 +286,9 @@
     async getPorts(kind = this.defaultKind()) {
       if (kind === 'webusb')
         return navigator.usb
-          ? (await navigator.usb.getDevices()).filter((d) => d.vendorId === vendorId).map(wrap)
+          ? (await navigator.usb.getDevices())
+              .filter((d) => supportedVendorIds.includes(d.vendorId))
+              .map(wrap)
           : [];
       return navigator.serial ? navigator.serial.getPorts() : [];
     },
